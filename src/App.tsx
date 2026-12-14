@@ -35,6 +35,12 @@ async function api<T>(route: string, init?: RequestInit): Promise<T> {
   if (!response.ok) throw new Error(data.error || 'Request failed (' + response.status + ').');
   return data as T;
 }
+function suggestModId(name: string): string {
+  const stem = name.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!stem) return '';
+  const usable = /^[a-z]/.test(stem) ? stem : 'mod_' + stem;
+  return (usable.length < 2 ? usable + '_mod' : usable).slice(0, 49).replace(/_+$/, '');
+}
 const json = (method: string, value: unknown): RequestInit => ({ method, body: JSON.stringify(value) });
 function IconBadge({ children }: { children: React.ReactNode }) { return <span className="icon-badge">{children}</span>; }
 function Brand({ small = false }: { small?: boolean }) {
@@ -110,7 +116,9 @@ function SpriteEditor({ project, element, notify }: { project: Project; element:
   </div>;
 }
 function App() {
-  const [online, setOnline] = useState(false);
+  const [connection, setConnection] = useState<'checking' | 'online' | 'offline'>('checking');
+  const probe = useRef<AbortController | null>(null);
+  const online = connection === 'online';
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<Project | null>(null);
@@ -144,8 +152,10 @@ function App() {
   const selected = elements.find(e => e.id === selectedElement) || elements[0] || null;
   const dirty = code !== lastSaved;
   const notify = useCallback((text: string, error = false) => setNotice({ text, error }), []);
-  const refreshProjects = useCallback(async () => {
-    const list = await api<Project[]>('/projects');
+  const refreshProjects = useCallback(async (signal?: AbortSignal) => {
+    const list = await api<Project[]>('/projects', { signal });
+    if (signal?.aborted) return;
+    if (!Array.isArray(list)) throw new Error('Local engine returned an invalid project list.');
     setProjects(list);
     setActive(current => {
       const remembered = localStorage.getItem('zuzumod:project');
@@ -172,16 +182,38 @@ function App() {
       setSection('code');
     } catch (error) { notify(String(error), true); }
   }, [notify]);
-  useEffect(() => {
-    (async () => {
-      try {
-        const response = await api<Health>('/health');
+  const connect = useCallback(async () => {
+    probe.current?.abort();
+    const controller = new AbortController();
+    probe.current = controller;
+    setConnection('checking');
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await api<Health>('/health', { signal: controller.signal });
+      if (response.ok !== true) throw new Error('Local engine is not ready.');
+      await refreshProjects(controller.signal);
+      if (probe.current === controller && !controller.signal.aborted) {
         setHealth(response);
-        setOnline(response.ok);
-        await refreshProjects();
-      } catch { setOnline(false); }
-    })();
+        setConnection('online');
+      }
+    } catch {
+      if (probe.current === controller) setConnection('offline');
+    } finally {
+      window.clearTimeout(timer);
+      if (probe.current === controller) {
+        if (controller.signal.aborted) setConnection('offline');
+        probe.current = null;
+      }
+    }
   }, [refreshProjects]);
+  useEffect(() => {
+    void connect();
+    return () => {
+      const controller = probe.current;
+      probe.current = null;
+      controller?.abort();
+    };
+  }, [connect]);
   useEffect(() => {
     if (!active) return;
     localStorage.setItem('zuzumod:project', active.id);
@@ -339,7 +371,7 @@ function App() {
     <header className="app-header">
       <Brand/>
       <div className="header-center"><span className="header-separator"/><span className="workspace-label">WORKSPACE</span><ChevronRight size={13}/><div className="project-switch"><select value={active?.id || ''} onChange={e => { if (dirty && !window.confirm('Discard unsaved changes?')) return; setActive(projects.find(p => p.id === e.target.value) || null); }}><option value="" disabled>Choose project</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={13}/></div><span className="header-divider"/><span className="breadcrumb-section">{sectionTitle}</span></div>
-      <div className="header-actions"><span className={'connection-pill ' + (online ? 'online' : 'offline')}><span className="tiny-dot"/>{online ? 'LOCAL ENGINE' : 'ENGINE OFFLINE'}</span><a className="icon-button" href={repository} target="_blank" rel="noopener noreferrer" title="View GitHub source"><GitBranch size={17}/></a><button className="icon-button" title="Settings" onClick={() => setSection('settings')}><Settings2 size={17}/></button></div>
+      <div className="header-actions"><span role="status" className={'connection-pill ' + (online ? 'online' : 'offline')}><span className="tiny-dot"/>{online ? 'LOCAL ENGINE' : connection === 'checking' ? 'CHECKING ENGINE' : 'ENGINE OFFLINE'}</span><a className="icon-button" href={repository} target="_blank" rel="noopener noreferrer" title="View GitHub source"><GitBranch size={17}/></a><button className="icon-button" title="Settings" onClick={() => setSection('settings')}><Settings2 size={17}/></button></div>
     </header>
     <div className="studio-shell">
       <nav className="activity-rail" aria-label="Studio navigation"><div className="rail-top">{nav.slice(0, 5).map(item => <button key={item.id} className={'rail-button ' + (section === item.id ? 'active' : '')} onClick={() => setSection(item.id)} title={item.label} aria-label={item.label}><item.icon size={21} strokeWidth={1.9}/></button>)}</div><div className="rail-bottom"><button className={'rail-button ' + (section === 'settings' ? 'active' : '')} onClick={() => setSection('settings')} title="Settings"><Settings2 size={21}/></button><button className="avatar-button" title="ZuzuMod Studio">Z</button></div></nav>
@@ -356,7 +388,7 @@ function App() {
         <div className="explorer-footer"><span><span className="tiny-dot green"/> 1.21.1 TOOLCHAIN</span><span>v0.1.0</span></div>
       </aside>
       <main className="main-view">
-        {!online ? <div className="centered-state"><IconBadge><AlertCircle size={26}/></IconBadge><h1>Local engine offline</h1><p>Start the app using <code>npm run dev</code>. The browser interface needs the local engine to create files and compile mods.</p><button className="primary-btn" onClick={() => window.location.reload()}>Reconnect</button></div>
+        {!online ? <div className="centered-state"><IconBadge>{connection === 'checking' ? <LoaderCircle size={26} className="spin"/> : <AlertCircle size={26}/>}</IconBadge><h1>{connection === 'checking' ? 'Checking the local engine' : 'Local engine offline'}</h1><p>{connection === 'checking' ? 'Connecting to your project workspace…' : <>Start the app using <code>npm run dev</code>, then reconnect without leaving this page.</>}</p><button className="primary-btn" disabled={connection === 'checking'} onClick={() => void connect()}>{connection === 'checking' ? 'Connecting…' : 'Reconnect'}</button></div>
         : !active ? <div className="welcome-screen"><div className="welcome-orb"><Box size={56}/></div><div className="eyebrow accent">CREATE SOMETHING UNREAL</div><h1>Your next mod<br/><em>starts here.</em></h1><p>A complete development workspace for NeoForge, with real code, visual mod tools, pixel art, AI-assisted creation, and build pipelines.</p><button className="primary-btn large" onClick={() => setShowProjectDialog(true)}><Plus size={18}/> Create new project <ArrowRight size={17}/></button><div className="welcome-features"><span><Braces size={16}/> Java editor</span><span><Paintbrush size={16}/> Pixel creator</span><span><Hammer size={16}/> Real compiler</span></div></div>
         : <>
           {section === 'code' && <div className="code-view">
@@ -376,7 +408,7 @@ function App() {
     </div>
     <footer className="status-bar"><div><span className="tiny-dot green"/> ZUZUMOD ENGINE <span className="status-separator"/> <span>{active ? active.id + ' / ' + active.minecraft : 'No project opened'}</span></div><div><span><Check size={14}/> Local workspace</span><span>UTF-8</span><span className="status-version">ZuzuMod Studio v0.1</span></div></footer>
     {notice && <div className={'toast ' + (notice.error ? 'error' : '')}><span>{notice.error ? <AlertCircle size={17}/> : <CheckCircle2 size={17}/>}</span><div>{notice.text}</div><button onClick={() => setNotice(null)}><X size={15}/></button></div>}
-    {showProjectDialog && <div className="modal-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !working) setShowProjectDialog(false); }}><form className="modal" onSubmit={createNewProject}><div className="modal-header"><IconBadge><Box size={21}/></IconBadge><button type="button" onClick={() => setShowProjectDialog(false)} disabled={working}><X size={20}/></button></div><span className="eyebrow accent">NEW MOD PROJECT</span><h2>Start creating.</h2><p>Create a working NeoForge 1.21.1 project with the official Gradle toolchain.</p><label className="field-label" htmlFor="new-project-name">Project name</label><input id="new-project-name" required maxLength={64} placeholder="My Awesome Mod" value={newProjectName} onChange={e => { setNewProjectName(e.target.value); if (!newProjectId || newProjectId === newProjectName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')) setNewProjectId(e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48)); }}/><label className="field-label" htmlFor="new-project-id">Mod ID</label><input id="new-project-id" required minLength={2} maxLength={49} pattern="[a-z][a-z0-9_]{1,48}" placeholder="my_awesome_mod" value={newProjectId} onChange={e => setNewProjectId(e.target.value.toLowerCase())}/><div className="modal-info"><ShieldCheck size={17}/><span>Requires internet for the official MDK download. Java 21 is required when you build, not when you create a project.</span></div><button type="submit" className="primary-btn large modal-submit" disabled={working}>{working ? <LoaderCircle size={17} className="spin"/> : <Plus size={17}/>} {working ? 'Setting up NeoForge…' : 'Create project'}</button></form></div>}
+    {showProjectDialog && <div className="modal-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !working) setShowProjectDialog(false); }}><form className="modal" onSubmit={createNewProject}><div className="modal-header"><IconBadge><Box size={21}/></IconBadge><button type="button" onClick={() => setShowProjectDialog(false)} disabled={working}><X size={20}/></button></div><span className="eyebrow accent">NEW MOD PROJECT</span><h2>Start creating.</h2><p>Create a working NeoForge 1.21.1 project with the official Gradle toolchain.</p><label className="field-label" htmlFor="new-project-name">Project name</label><input id="new-project-name" autoFocus required maxLength={64} placeholder="My Awesome Mod" value={newProjectName} onChange={e => { setNewProjectName(e.target.value); if (!newProjectId || newProjectId === suggestModId(newProjectName)) setNewProjectId(suggestModId(e.target.value)); }}/><label className="field-label" htmlFor="new-project-id">Mod ID</label><input id="new-project-id" required minLength={2} maxLength={49} pattern="[a-z][a-z0-9_]{1,48}" placeholder="my_awesome_mod" aria-describedby="mod-id-hint" value={newProjectId} onChange={e => setNewProjectId(e.target.value.toLowerCase())}/><p id="mod-id-hint" className="microcopy">Use 2–49 lowercase letters, digits, or underscores. Start with a letter.</p><div className="modal-info"><ShieldCheck size={17}/><span>Requires internet for the official MDK download. Java 21 is required when you build, not when you create a project.</span></div><button type="submit" className="primary-btn large modal-submit" disabled={working}>{working ? <LoaderCircle size={17} className="spin"/> : <Plus size={17}/>} {working ? 'Setting up NeoForge…' : 'Create project'}</button></form></div>}
     {showElementDialog && <div className="modal-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !working) setShowElementDialog(false); }}><form className="modal" onSubmit={createNewElement}><div className="modal-header"><IconBadge><Boxes size={21}/></IconBadge><button type="button" onClick={() => setShowElementDialog(false)} disabled={working}><X size={20}/></button></div><span className="eyebrow accent">VISUAL ELEMENT CREATOR</span><h2>Make a new element.</h2><p>ZuzuMod generates Java registration, models, language entries, and an editable texture.</p><div className="type-picker"><button type="button" className={newElementType === 'item' ? 'active' : ''} onClick={() => setNewElementType('item')}><Package size={18}/> Item</button><button type="button" className={newElementType === 'block' ? 'active' : ''} onClick={() => setNewElementType('block')}><Box size={18}/> Block</button></div><label className="field-label" htmlFor="element-name">Display name</label><input id="element-name" required maxLength={60} value={newElementName} onChange={e => { const oldName = newElementName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, ''); const nextId = e.target.value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48); if (!newElementId || newElementId === oldName) setNewElementId(nextId); setNewElementName(e.target.value); }} placeholder="Ruby Crystal"/><label className="field-label" htmlFor="element-id">Registry ID</label><input id="element-id" required pattern="[a-z][a-z0-9_]{1,48}" value={newElementId} onChange={e => setNewElementId(e.target.value.toLowerCase())} placeholder="ruby_crystal"/><label className="field-label">Starting texture color</label><div className="modal-color"><input type="color" value={newElementColor} onChange={e => setNewElementColor(e.target.value)}/><span>{newElementColor.toUpperCase()}</span><span className="subtle">Editable in Sprite Studio</span></div><button type="submit" className="primary-btn large modal-submit" disabled={working}>{working ? <LoaderCircle size={17} className="spin"/> : <Plus size={17}/>} {working ? 'Generating files…' : 'Create ' + newElementType}</button></form></div>}
   </div>;
 }
