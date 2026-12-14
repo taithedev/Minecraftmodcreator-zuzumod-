@@ -110,7 +110,9 @@ function SpriteEditor({ project, element, notify }: { project: Project; element:
   </div>;
 }
 function App() {
-  const [online, setOnline] = useState(false);
+  const [connection, setConnection] = useState<'checking' | 'online' | 'offline'>('checking');
+  const probe = useRef<AbortController | null>(null);
+  const online = connection === 'online';
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<Project | null>(null);
@@ -144,8 +146,10 @@ function App() {
   const selected = elements.find(e => e.id === selectedElement) || elements[0] || null;
   const dirty = code !== lastSaved;
   const notify = useCallback((text: string, error = false) => setNotice({ text, error }), []);
-  const refreshProjects = useCallback(async () => {
-    const list = await api<Project[]>('/projects');
+  const refreshProjects = useCallback(async (signal?: AbortSignal) => {
+    const list = await api<Project[]>('/projects', { signal });
+    if (signal?.aborted) return;
+    if (!Array.isArray(list)) throw new Error('Local engine returned an invalid project list.');
     setProjects(list);
     setActive(current => {
       const remembered = localStorage.getItem('zuzumod:project');
@@ -172,16 +176,38 @@ function App() {
       setSection('code');
     } catch (error) { notify(String(error), true); }
   }, [notify]);
-  useEffect(() => {
-    (async () => {
-      try {
-        const response = await api<Health>('/health');
+  const connect = useCallback(async () => {
+    probe.current?.abort();
+    const controller = new AbortController();
+    probe.current = controller;
+    setConnection('checking');
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await api<Health>('/health', { signal: controller.signal });
+      if (response.ok !== true) throw new Error('Local engine is not ready.');
+      await refreshProjects(controller.signal);
+      if (probe.current === controller && !controller.signal.aborted) {
         setHealth(response);
-        setOnline(response.ok);
-        await refreshProjects();
-      } catch { setOnline(false); }
-    })();
+        setConnection('online');
+      }
+    } catch {
+      if (probe.current === controller) setConnection('offline');
+    } finally {
+      window.clearTimeout(timer);
+      if (probe.current === controller) {
+        if (controller.signal.aborted) setConnection('offline');
+        probe.current = null;
+      }
+    }
   }, [refreshProjects]);
+  useEffect(() => {
+    void connect();
+    return () => {
+      const controller = probe.current;
+      probe.current = null;
+      controller?.abort();
+    };
+  }, [connect]);
   useEffect(() => {
     if (!active) return;
     localStorage.setItem('zuzumod:project', active.id);
@@ -339,7 +365,7 @@ function App() {
     <header className="app-header">
       <Brand/>
       <div className="header-center"><span className="header-separator"/><span className="workspace-label">WORKSPACE</span><ChevronRight size={13}/><div className="project-switch"><select value={active?.id || ''} onChange={e => { if (dirty && !window.confirm('Discard unsaved changes?')) return; setActive(projects.find(p => p.id === e.target.value) || null); }}><option value="" disabled>Choose project</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={13}/></div><span className="header-divider"/><span className="breadcrumb-section">{sectionTitle}</span></div>
-      <div className="header-actions"><span className={'connection-pill ' + (online ? 'online' : 'offline')}><span className="tiny-dot"/>{online ? 'LOCAL ENGINE' : 'ENGINE OFFLINE'}</span><a className="icon-button" href={repository} target="_blank" rel="noopener noreferrer" title="View GitHub source"><GitBranch size={17}/></a><button className="icon-button" title="Settings" onClick={() => setSection('settings')}><Settings2 size={17}/></button></div>
+      <div className="header-actions"><span role="status" className={'connection-pill ' + (online ? 'online' : 'offline')}><span className="tiny-dot"/>{online ? 'LOCAL ENGINE' : connection === 'checking' ? 'CHECKING ENGINE' : 'ENGINE OFFLINE'}</span><a className="icon-button" href={repository} target="_blank" rel="noopener noreferrer" title="View GitHub source"><GitBranch size={17}/></a><button className="icon-button" title="Settings" onClick={() => setSection('settings')}><Settings2 size={17}/></button></div>
     </header>
     <div className="studio-shell">
       <nav className="activity-rail" aria-label="Studio navigation"><div className="rail-top">{nav.slice(0, 5).map(item => <button key={item.id} className={'rail-button ' + (section === item.id ? 'active' : '')} onClick={() => setSection(item.id)} title={item.label} aria-label={item.label}><item.icon size={21} strokeWidth={1.9}/></button>)}</div><div className="rail-bottom"><button className={'rail-button ' + (section === 'settings' ? 'active' : '')} onClick={() => setSection('settings')} title="Settings"><Settings2 size={21}/></button><button className="avatar-button" title="ZuzuMod Studio">Z</button></div></nav>
@@ -356,7 +382,7 @@ function App() {
         <div className="explorer-footer"><span><span className="tiny-dot green"/> 1.21.1 TOOLCHAIN</span><span>v0.1.0</span></div>
       </aside>
       <main className="main-view">
-        {!online ? <div className="centered-state"><IconBadge><AlertCircle size={26}/></IconBadge><h1>Local engine offline</h1><p>Start the app using <code>npm run dev</code>. The browser interface needs the local engine to create files and compile mods.</p><button className="primary-btn" onClick={() => window.location.reload()}>Reconnect</button></div>
+        {!online ? <div className="centered-state"><IconBadge>{connection === 'checking' ? <LoaderCircle size={26} className="spin"/> : <AlertCircle size={26}/>}</IconBadge><h1>{connection === 'checking' ? 'Checking the local engine' : 'Local engine offline'}</h1><p>{connection === 'checking' ? 'Connecting to your project workspace…' : <>Start the app using <code>npm run dev</code>, then reconnect without leaving this page.</>}</p><button className="primary-btn" disabled={connection === 'checking'} onClick={() => void connect()}>{connection === 'checking' ? 'Connecting…' : 'Reconnect'}</button></div>
         : !active ? <div className="welcome-screen"><div className="welcome-orb"><Box size={56}/></div><div className="eyebrow accent">CREATE SOMETHING UNREAL</div><h1>Your next mod<br/><em>starts here.</em></h1><p>A complete development workspace for NeoForge, with real code, visual mod tools, pixel art, AI-assisted creation, and build pipelines.</p><button className="primary-btn large" onClick={() => setShowProjectDialog(true)}><Plus size={18}/> Create new project <ArrowRight size={17}/></button><div className="welcome-features"><span><Braces size={16}/> Java editor</span><span><Paintbrush size={16}/> Pixel creator</span><span><Hammer size={16}/> Real compiler</span></div></div>
         : <>
           {section === 'code' && <div className="code-view">
