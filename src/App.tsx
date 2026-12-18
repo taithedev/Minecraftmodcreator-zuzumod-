@@ -1,5 +1,5 @@
 import type * as React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import {
   AlertCircle, ArrowRight, Box, Boxes, Braces, Check, CheckCircle2, ChevronDown,
@@ -122,6 +122,14 @@ function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<Project | null>(null);
+  const activeId = active?.id ?? '';
+  const activeProject = useRef('');
+  const fileRequest = useRef(0);
+  useLayoutEffect(() => {
+    activeProject.current = activeId;
+    fileRequest.current++;
+    return () => { activeProject.current = ''; fileRequest.current++; };
+  }, [activeId]);
   const [section, setSection] = useState<Section>('code');
   const [files, setFiles] = useState<string[]>([]);
   const [fileSearch, setFileSearch] = useState('');
@@ -168,19 +176,25 @@ function App() {
       api<Element[]>('/projects/' + id + '/elements'),
       api<string[]>('/projects/' + id + '/artifacts')
     ]);
+    if (activeProject.current !== id) return [];
     setFiles(fileList);
     setElements(items);
     setArtifacts(jars);
     setSelectedElement(current => items.some(e => e.id === current) ? current : items[0]?.id || '');
+    return fileList;
   }, []);
   const openFile = useCallback(async (id: string, file: string) => {
+    if (activeProject.current !== id) return;
+    const request = ++fileRequest.current;
+    const current = () => activeProject.current === id && fileRequest.current === request;
     try {
       const data = await api<{ content: string }>('/projects/' + id + '/file?path=' + encodeURIComponent(file));
+      if (!current()) return;
       setSelectedFile(file);
       setCode(data.content);
       setLastSaved(data.content);
       setSection('code');
-    } catch (error) { notify(String(error), true); }
+    } catch (error) { if (current()) notify(String(error), true); }
   }, [notify]);
   const connect = useCallback(async () => {
     probe.current?.abort();
@@ -215,18 +229,23 @@ function App() {
     };
   }, [connect]);
   useEffect(() => {
-    if (!active) return;
-    localStorage.setItem('zuzumod:project', active.id);
+    if (!activeId) return;
+    localStorage.setItem('zuzumod:project', activeId);
+    const request = ++fileRequest.current;
+    const current = () => activeProject.current === activeId && fileRequest.current === request;
+    setFiles([]);
+    setElements([]);
+    setArtifacts([]);
     setSelectedFile('');
     setCode('');
     setLastSaved('');
     setBuild({ running: false, task: null, exitCode: null, logs: [] });
-    void refreshProject(active.id).then(async () => {
-      const list = await api<string[]>('/projects/' + active.id + '/files');
+    void refreshProject(activeId).then(async list => {
+      if (!current()) return;
       const starter = list.find(p => p.endsWith('Mod.java')) || list.find(p => p.endsWith('.java')) || list[0];
-      if (starter) await openFile(active.id, starter);
-    }).catch(e => notify(String(e), true));
-  }, [active, refreshProject, openFile, notify]);
+      if (starter) await openFile(activeId, starter);
+    }).catch(e => { if (current()) notify(String(e), true); });
+  }, [activeId, refreshProject, openFile, notify]);
   useEffect(() => {
     if (!active) return;
     let mounted = true;
@@ -394,7 +413,7 @@ function App() {
           {section === 'code' && <div className="code-view">
             <div className="view-toolbar"><div className="tab-cluster"><span className="tab-item active"><FileIcon file={selectedFile}/>{selectedFile?.split('/').pop() || 'Select a file'}{dirty && <i className="dirty-dot"/>}</span></div><div className="toolbar-actions"><span className="tool-hint">Ctrl + S</span><button className="secondary-btn compact" onClick={() => void saveCode()} disabled={!dirty}><Save size={15}/> Save</button><button className="primary-btn compact" onClick={() => void task('build')} disabled={build.running}><Hammer size={15}/> Build mod</button></div></div>
             <div className="editor-breadcrumb">{selectedFile.split('/').map((part, i) => <span key={i}>{i > 0 && <ChevronRight size={11}/>} {part}</span>)}</div>
-            <div className="monaco-container">{selectedFile ? <Editor path={selectedFile} height="100%" language={selectedFile.endsWith('.java') ? 'java' : selectedFile.endsWith('.json') ? 'json' : 'plaintext'} value={code} onChange={v => setCode(v || '')} beforeMount={monaco => monaco.editor.defineTheme('zuzumod-dark', { base: 'vs-dark', inherit: true, rules: [{ token: 'keyword', foreground: 'c4a7ff' }, { token: 'string', foreground: '9bdfba' }, { token: 'comment', foreground: '69738a' }, { token: 'number', foreground: 'f8c98c' }], colors: { 'editor.background': '#0b101b', 'editorLineNumber.foreground': '#4b5266', 'editorCursor.foreground': '#a99bff', 'editor.selectionBackground': '#39365775', 'editor.lineHighlightBackground': '#ffffff08' } })} theme="zuzumod-dark" options={{ fontSize: 13, lineHeight: 23, minimap: { enabled: true, scale: 1, showSlider: 'mouseover' }, fontFamily: "'JetBrains Mono', Consolas, monospace", smoothScrolling: true, padding: { top: 20, bottom: 28 }, scrollBeyondLastLine: false, automaticLayout: true, tabSize: 4, bracketPairColorization: { enabled: true }, guides: { indentation: true } }}/>:<div className="centered-state"><FileCode2 size={32}/><p>Select a source file from Explorer.</p></div>}</div>
+            <div className="monaco-container">{selectedFile ? <Editor path={selectedFile} height="100%" language={selectedFile.endsWith('.java') ? 'java' : selectedFile.endsWith('.json') ? 'json' : 'plaintext'} value={code} onChange={v => { if ((v || '') !== code) fileRequest.current++; setCode(v || ''); }} beforeMount={monaco => monaco.editor.defineTheme('zuzumod-dark', { base: 'vs-dark', inherit: true, rules: [{ token: 'keyword', foreground: 'c4a7ff' }, { token: 'string', foreground: '9bdfba' }, { token: 'comment', foreground: '69738a' }, { token: 'number', foreground: 'f8c98c' }], colors: { 'editor.background': '#0b101b', 'editorLineNumber.foreground': '#4b5266', 'editorCursor.foreground': '#a99bff', 'editor.selectionBackground': '#39365775', 'editor.lineHighlightBackground': '#ffffff08' } })} theme="zuzumod-dark" options={{ fontSize: 13, lineHeight: 23, minimap: { enabled: true, scale: 1, showSlider: 'mouseover' }, fontFamily: "'JetBrains Mono', Consolas, monospace", smoothScrolling: true, padding: { top: 20, bottom: 28 }, scrollBeyondLastLine: false, automaticLayout: true, tabSize: 4, bracketPairColorization: { enabled: true }, guides: { indentation: true } }}/>:<div className="centered-state"><FileCode2 size={32}/><p>Select a source file from Explorer.</p></div>}</div>
             <div className="editor-status"><span><span className="tiny-dot green"/> {dirty ? 'Unsaved changes' : 'All changes saved'}</span><span>{selectedFile.endsWith('.java') ? 'Java 21' : 'Text'} · UTF-8</span><span>NeoForge {active.minecraft}</span></div>
           </div>}
           {section === 'elements' && <div className="scroll-view"><div className="page-heading"><div><div className="eyebrow accent">VISUAL MOD BUILDER</div><h1>Mod elements</h1><p>Create real registries and assets, with no Java required.</p></div><button className="primary-btn" onClick={() => setShowElementDialog(true)}><Plus size={16}/> Add element</button></div><div className="stat-stripe"><div><Boxes size={18}/><strong>{elements.length}</strong><span>Total elements</span></div><div><Package size={18}/><strong>{elements.filter(e => e.type === 'item').length}</strong><span>Items</span></div><div><Box size={18}/><strong>{elements.filter(e => e.type === 'block').length}</strong><span>Blocks</span></div></div><div className="section-subhead"><h3>Your creations</h3><span>All elements compile into your mod</span></div><div className="elements-grid">{elements.map(e => <button key={e.id} className="element-card" onClick={() => { setSelectedElement(e.id); setSection('sprites'); }}><div className="element-preview"><img src={'/api/projects/' + active.id + '/texture/' + e.type + '/' + e.id} alt="" /></div><div className="element-card-text"><strong>{e.name}</strong><small>{active.id + ':' + e.id}</small></div><span className="small-tag">{e.type.toUpperCase()}</span></button>)}<button className="element-card create-card" onClick={() => setShowElementDialog(true)}><div className="create-card-graphic"><Plus size={24}/></div><strong>Create something new</strong><small>Item or block</small></button></div><div className="feature-note"><Sparkles size={18}/><div><strong>No-code, real output</strong><span>Elements are converted to Java registrations, model JSON files, language keys and PNG textures in your project. Open them in Code to inspect.</span></div></div></div>}
